@@ -1,6 +1,5 @@
-diffusers
-Pillow<10.0
+diffusers>=0.14.0
+Pillow
 accelerate>=0.11.0
-torch>=1.4
-torchvision
+torch>=1.8
 transformers>=4.21.0

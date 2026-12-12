@@ -5,11 +5,16 @@ from typing import Callable, List, Optional, Union
 
 import torch
 
-from transformers import CLIPFeatureExtractor, CLIPTextModel, CLIPTokenizer
+from transformers import CLIPTextModel, CLIPTokenizer
 
+try:  # transformers >= 4.26
+    from transformers import CLIPImageProcessor as CLIPFeatureExtractor
+except ImportError:  # older transformers
+    from transformers import CLIPFeatureExtractor
+
+from diffusers import DiffusionPipeline
 from diffusers.configuration_utils import FrozenDict
 from diffusers.models import AutoencoderKL, UNet2DConditionModel
-from diffusers.pipeline_utils import DiffusionPipeline
 from diffusers.pipelines.stable_diffusion.safety_checker import StableDiffusionSafetyChecker
 from diffusers.schedulers import DDIMScheduler, LMSDiscreteScheduler, PNDMScheduler
 from diffusers.utils import deprecate, logging
@@ -142,10 +147,10 @@ class SemanticEditPipeline(DiffusionPipeline):
         editing_prompt: Optional[Union[str, List[str]]] = None,
         editing_prompt_prompt_embeddings=None,
         reverse_editing_direction: Optional[Union[bool, List[bool]]] = False,
-        edit_guidance_scale: Optional[Union[float, List[float]]] = 500,
+        edit_guidance_scale: Optional[Union[float, List[float]]] = 5,
         edit_warmup_steps: Optional[Union[int, List[int]]] = 10,
         edit_cooldown_steps: Optional[Union[int, List[int]]] = None,
-        edit_threshold: Optional[Union[float, List[float]]] = None,
+        edit_threshold: Optional[Union[float, List[float]]] = 0.9,
         edit_momentum_scale: Optional[float] = 0.1,
         edit_mom_beta: Optional[float] = 0.4,
         edit_weights: Optional[List[float]] = None,
@@ -170,10 +175,12 @@ class SemanticEditPipeline(DiffusionPipeline):
                 `guidance_scale` is defined as `w` of equation 2. of [Imagen
                 Paper](https://arxiv.org/pdf/2205.11487.pdf). Guidance scale is enabled by setting `guidance_scale >
                 1`. Higher guidance scale encourages to generate images that are closely linked to the text `prompt`,
-                usually at the expense of lower image quality.
+                usually at the expense of lower image quality. Semantic guidance is only applied when
+                `guidance_scale > 1`; otherwise the editing prompts are ignored and a warning is raised.
             negative_prompt (`str` or `List[str]`, *optional*):
                 The prompt or prompts not to guide the image generation. Ignored when not using guidance (i.e., ignored
-                if `guidance_scale` is less than `1`).
+                if `guidance_scale` is less than `1`). With semantic guidance, the negative-prompt estimate replaces the
+                unconditional estimate, so every edit direction is computed relative to the negative prompt.
             num_images_per_prompt (`int`, *optional*, defaults to 1):
                 The number of images to generate per prompt.
             eta (`float`, *optional*, defaults to 0.0):
@@ -202,6 +209,9 @@ class SemanticEditPipeline(DiffusionPipeline):
                 The prompt or prompts to use for Semantic guidance. Semantic guidance is disabled by setting
                 `editing_prompt = None`. Guidance direction of prompt should be specified via
                 `reverse_editing_direction`.
+            editing_prompt_prompt_embeddings (`torch.Tensor`, *optional*):
+                Pre-computed text embeddings of the editing concepts, of shape `(num_concepts, seq_len, hidden_dim)`.
+                Used instead of `editing_prompt`; every concept is applied to every prompt in the batch.
             reverse_editing_direction (`bool` or `List[bool]`, *optional*):
                 Whether the corresponding prompt in `editing_prompt` should be increased or decreased.
             edit_guidance_scale (`float` or `List[float]`, *optional*, defaults to 5):
@@ -209,14 +219,17 @@ class SemanticEditPipeline(DiffusionPipeline):
             edit_warmup_steps (`float` or `List[float]`, *optional*, defaults to 10):
                 Number of diffusion steps (for each prompt) for which semantic guidance will not be applied. Momentum
                 will still be calculated for those steps and applied once all warmup periods are over.
-            edit_cooldown_steps (`float` or `List[float]`, *optional*, defaults to 10):
+            edit_cooldown_steps (`float` or `List[float]`, *optional*, defaults to `None`):
                 Number of diffusion steps (for each prompt) after which semantic guidance will no longer be applied.
-            edit_threshold (`float` or `List[float]`, *optional*, defaults to `None`):
-                Threshold of semantic guidance.
+                If `None`, semantic guidance is applied until the end of the diffusion process.
+            edit_threshold (`float` or `List[float]`, *optional*, defaults to 0.9):
+                Percentile threshold of semantic guidance. The percentile of the absolute guidance values is computed
+                separately for each latent channel of each image, and values below it are set to zero, i.e.
+                `edit_threshold=0.9` keeps the 10% largest-magnitude values of every latent channel.
             edit_momentum_scale (`float`, *optional*, defaults to 0.1):
                 Scale of the momentum to be added to the semantic guidance at each diffusion step. If set to 0.0 momentum
                 will be disabled. Momentum is already built up during warmup, i.e. for diffusion steps smaller than
-                `sld_warmup_steps`. Momentum will only be added to latent guidance once all warmup periods are
+                `edit_warmup_steps`. Momentum will only be added to latent guidance once all warmup periods are
                 finished.
             edit_mom_beta (`float`, *optional*, defaults to 0.4):
                 Defines how semantic guidance momentum builds up. `edit_mom_beta` indicates how much of the previous
@@ -224,7 +237,8 @@ class SemanticEditPipeline(DiffusionPipeline):
                 than `edit_warmup_steps`.
             edit_weights (`List[float]`, *optional*, defaults to `None`):
                 Indicates how much each individual concept should influence the overall guidance. If no weights are
-                provided all concepts are applied equally.
+                provided all concepts are applied equally. Negative weights are treated as 0. While only some of the
+                concepts have finished their warm-up, the weights of those concepts are rescaled to sum to 1.
 
         Returns:
             [`~pipelines.stable_diffusion.StableDiffusionPipelineOutput`] or `tuple`:
@@ -312,7 +326,10 @@ class SemanticEditPipeline(DiffusionPipeline):
                     edit_concepts_input_ids = edit_concepts_input_ids[:, : self.tokenizer.model_max_length]
                 edit_concepts = self.text_encoder(edit_concepts_input_ids.to(self.device))[0]
             else:
-                edit_concepts = editing_prompt_prompt_embeddings.to(self.device).repeat(batch_size, 1, 1)
+                # concept-major order [e0, e0, ..., e1, e1, ...], as for string editing prompts above
+                edit_concepts = editing_prompt_prompt_embeddings.to(
+                    device=self.device, dtype=text_embeddings.dtype
+                ).repeat_interleave(batch_size, dim=0)
 
             # duplicate text embeddings for each generation per prompt, using mps friendly method
             bs_embed_edit, seq_len_edit, _ = edit_concepts.shape
@@ -323,20 +340,26 @@ class SemanticEditPipeline(DiffusionPipeline):
         # of the Imagen paper: https://arxiv.org/pdf/2205.11487.pdf . `guidance_scale = 1`
         # corresponds to doing no classifier free guidance.
         do_classifier_free_guidance = guidance_scale > 1.0
+        if enable_edit_guidance and not do_classifier_free_guidance:
+            warnings.warn(
+                f"Semantic guidance requires `guidance_scale > 1`, got {guidance_scale}; the editing prompts are"
+                " ignored.",
+                UserWarning,
+            )
         # get unconditional embeddings for classifier free guidance
 
 
         if do_classifier_free_guidance:
             uncond_tokens: List[str]
             if negative_prompt is None:
-                uncond_tokens = [""]
+                uncond_tokens = [""] * batch_size
             elif type(prompt) is not type(negative_prompt):
                 raise TypeError(
                     f"`negative_prompt` should be the same type to `prompt`, but got {type(negative_prompt)} !="
                     f" {type(prompt)}."
                 )
             elif isinstance(negative_prompt, str):
-                uncond_tokens = [negative_prompt]
+                uncond_tokens = [negative_prompt] * batch_size
             elif batch_size != len(negative_prompt):
                 raise ValueError(
                     f"`negative_prompt`: {negative_prompt} has batch size {len(negative_prompt)}, but `prompt`:"
@@ -358,7 +381,7 @@ class SemanticEditPipeline(DiffusionPipeline):
 
             # duplicate unconditional embeddings for each generation per prompt, using mps friendly method
             seq_len = uncond_embeddings.shape[1]
-            uncond_embeddings = uncond_embeddings.repeat(batch_size, num_images_per_prompt, 1)
+            uncond_embeddings = uncond_embeddings.repeat(1, num_images_per_prompt, 1)
             uncond_embeddings = uncond_embeddings.view(batch_size * num_images_per_prompt, seq_len, -1)
 
             # For classifier free guidance, we need to do two forward passes.
@@ -373,7 +396,7 @@ class SemanticEditPipeline(DiffusionPipeline):
         # Unlike in other pipelines, latents need to be generated in the target device
         # for 1-to-1 results reproducibility with the CompVis implementation.
         # However this currently doesn't work in `mps`.
-        latents_shape = (batch_size * num_images_per_prompt, self.unet.in_channels, height // 8, width // 8)
+        latents_shape = (batch_size * num_images_per_prompt, self.unet.config.in_channels, height // 8, width // 8)
         latents_dtype = text_embeddings.dtype
         if latents is None:
             if self.device.type == "mps":
@@ -394,6 +417,8 @@ class SemanticEditPipeline(DiffusionPipeline):
         # Some schedulers like PNDM have timesteps as arrays
         # It's more optimized to move all timesteps to correct device beforehand
         timesteps_tensor = self.scheduler.timesteps.to(self.device)
+        # second-order schedulers (e.g. Heun) run more model evaluations than `num_inference_steps`
+        num_estimate_slots = max(num_inference_steps + 1, len(timesteps_tensor))
 
         # scale the initial noise by the standard deviation required by the scheduler
         latents = latents * self.scheduler.init_noise_sigma
@@ -436,18 +461,18 @@ class SemanticEditPipeline(DiffusionPipeline):
                 # noise_guidance = (noise_pred_text - noise_pred_edit_concepts[0])
 
                 if self.uncond_estimates is None:
-                    self.uncond_estimates = torch.zeros((num_inference_steps+1, *noise_pred_uncond.shape))
+                    self.uncond_estimates = torch.zeros((num_estimate_slots, *noise_pred_uncond.shape))
                 self.uncond_estimates[i] = noise_pred_uncond.detach().cpu()
 
                 if self.text_estimates is None:
-                    self.text_estimates = torch.zeros((num_inference_steps+1, *noise_pred_text.shape))
+                    self.text_estimates = torch.zeros((num_estimate_slots, *noise_pred_text.shape))
                 self.text_estimates[i] = noise_pred_text.detach().cpu()
 
                 if self.edit_estimates is None and enable_edit_guidance:
-                    self.edit_estimates = torch.zeros((num_inference_steps+1, len(noise_pred_edit_concepts), *noise_pred_edit_concepts[0].shape))
+                    self.edit_estimates = torch.zeros((num_estimate_slots, len(noise_pred_edit_concepts), *noise_pred_edit_concepts[0].shape))
 
                 if self.sem_guidance is None:
-                    self.sem_guidance = torch.zeros((num_inference_steps + 1, *noise_pred_text.shape))
+                    self.sem_guidance = torch.zeros((num_estimate_slots, *noise_pred_text.shape))
 
                 if edit_momentum is None:
                     edit_momentum = torch.zeros_like(noise_guidance)
@@ -499,20 +524,19 @@ class SemanticEditPipeline(DiffusionPipeline):
                             continue
 
                         noise_guidance_edit_tmp = noise_pred_edit_concept - noise_pred_uncond
-                        # tmp_weights = (noise_pred_text - noise_pred_edit_concept).sum(dim=(1, 2, 3))
-                        tmp_weights = (noise_guidance - noise_pred_edit_concept).sum(dim=(1, 2, 3))
-
-                        tmp_weights = torch.full_like(tmp_weights, edit_weight_c) #* (1 / enabled_editing_prompts)
                         if reverse_editing_direction_c:
                             noise_guidance_edit_tmp = noise_guidance_edit_tmp * -1
-                        concept_weights[c, :] = tmp_weights
+                        concept_weights[c, :] = edit_weight_c
 
                         noise_guidance_edit_tmp = noise_guidance_edit_tmp * edit_guidance_scale_c
-                        tmp = torch.quantile(torch.abs(noise_guidance_edit_tmp).flatten(start_dim=2), edit_threshold_c, dim=2, keepdim=False)
+                        # percentile per latent channel of each image; torch.quantile only accepts float32/float64,
+                        # so the threshold is computed in float32 for half-precision pipelines
+                        abs_guidance = torch.abs(noise_guidance_edit_tmp).float()
+                        tmp = torch.quantile(abs_guidance.flatten(start_dim=2), edit_threshold_c, dim=2, keepdim=False)
                         noise_guidance_edit_tmp = torch.where(
-                            torch.abs(noise_guidance_edit_tmp) >= tmp[:, :, None, None]
-                            , noise_guidance_edit_tmp
-                            , torch.zeros_like(noise_guidance_edit_tmp)
+                            abs_guidance >= tmp[:, :, None, None],
+                            noise_guidance_edit_tmp,
+                            torch.zeros_like(noise_guidance_edit_tmp),
                         )
                         noise_guidance_edit[c, :, :, :, :] = noise_guidance_edit_tmp
 
@@ -529,7 +553,8 @@ class SemanticEditPipeline(DiffusionPipeline):
                             concept_weights_tmp < 0, torch.zeros_like(concept_weights_tmp), concept_weights_tmp
                         )
                         concept_weights_tmp = concept_weights_tmp / concept_weights_tmp.sum(dim=0)
-                       # concept_weights_tmp = torch.nan_to_num(concept_weights_tmp)
+                        # warmed-up concepts whose weights sum to 0 contribute no guidance (instead of 0/0 = NaN)
+                        concept_weights_tmp = torch.nan_to_num(concept_weights_tmp)
 
                         noise_guidance_edit_tmp = torch.index_select(
                             noise_guidance_edit.to(self.device), 0, warmup_inds
@@ -566,7 +591,8 @@ class SemanticEditPipeline(DiffusionPipeline):
                     edit_guidance = sem_guidance[i].to(self.device)
                     noise_guidance = noise_guidance + edit_guidance
 
-                noise_pred = noise_pred_uncond + noise_guidance
+                # the guidance terms are accumulated in float32; return to the latents' dtype for the scheduler
+                noise_pred = (noise_pred_uncond + noise_guidance).to(latents.dtype)
 
                 # compute the previous noisy sample x_t -> x_t-1
             latents = self.scheduler.step(noise_pred, t, latents, **extra_step_kwargs).prev_sample
@@ -575,7 +601,7 @@ class SemanticEditPipeline(DiffusionPipeline):
             if callback is not None and i % callback_steps == 0:
                 callback(i, t, latents)
 
-        latents = 1 / 0.18215 * latents
+        latents = 1 / getattr(self.vae.config, "scaling_factor", 0.18215) * latents
         image = self.vae.decode(latents).sample
 
         image = (image / 2 + 0.5).clamp(0, 1)
