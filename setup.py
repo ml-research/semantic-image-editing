@@ -1,7 +1,9 @@
 import os
 
-import pkg_resources
 from setuptools import setup, find_packages
+
+with open(os.path.join(os.path.dirname(__file__), "requirements.txt")) as f:
+    install_requires = [line.strip() for line in f if line.strip() and not line.startswith("#")]
 
 setup(
     name="semdiffusers",
@@ -16,11 +18,7 @@ setup(
     url="https://github.com/ml-research/semantic-image-editing",
     package_dir={"": "src"},
     packages=find_packages("src"),
-    install_requires=[
-        str(r)
-        for r in pkg_resources.parse_requirements(
-            open(os.path.join(os.path.dirname(__file__), "requirements.txt"))
-        )
-    ],
+    install_requires=install_requires,
+    extras_require={"test": ["pytest"]},
     include_package_data=True,
 )

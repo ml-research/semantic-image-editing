@@ -1,6 +1,6 @@
 # Semantic Guidance for Diffusion
 
-Official Implementation of the [Paper](https://arxiv.org/abs/2301.12247) **SEGA: Instructing Diffusion using Semantic Dimensions**. 
+Official Implementation of the [Paper](https://arxiv.org/abs/2301.12247) **SEGA: Instructing Text-to-Image Models using Semantic Guidance** (NeurIPS 2023). 
 
 You may find the implementation of the previous [pre-print](http://arxiv.org/abs/2212.06013) **The Stable Artist: Interacting with Concepts in Diffusion Latent Space** under the tag [StableArtist](https://github.com/ml-research/semantic-image-editing/tree/StableArtist).
 
@@ -65,23 +65,31 @@ out = pipe(prompt='a photo of the face of a woman', generator=gen, num_images_pe
            reverse_editing_direction=[False, False, False, False], # Direction of guidance i.e. increase all concepts
            edit_warmup_steps=[10, 10, 10,10], # Warmup period for each concept
            edit_guidance_scale=[4, 5, 5, 5.4], # Guidance scale for each concept
-           edit_threshold=[0.99, 0.975, 0.925, 0.96], # Threshold for each concept. Threshold equals the percentile of the latent space that will be discarded. I.e. threshold=0.99 uses 1% of the latent dimensions
+           edit_threshold=[0.99, 0.975, 0.925, 0.96], # Threshold for each concept. Threshold equals the percentile of each latent channel that will be discarded. I.e. threshold=0.99 uses 1% of the latent dimensions
            edit_momentum_scale=0.3, # Momentum scale that will be added to the latent guidance
            edit_mom_beta=0.6, # Momentum beta
-           edit_weights=[1,1,1,1,1] # Weights of the individual concepts against each other
+           edit_weights=[1,1,1,1] # Weights of the individual concepts against each other
           )
 images = out.images
 
 ```
 
+## Tests
+The CPU regression tests build the pipeline from tiny random modules and need no downloads:
+
+```cmd
+pip install ".[test]"
+pytest tests
+```
+
 ## Citation
 If you like or use our work please cite us:
 ```bibtex
-@article{brack2023Sega,
-      title={SEGA: Instructing Diffusion using Semantic Dimensions}, 
+@inproceedings{brack2023sega,
+      title={{SEGA}: Instructing Text-to-Image Models using Semantic Guidance},
       author={Manuel Brack and Felix Friedrich and Dominik Hintersdorf and Lukas Struppek and Patrick Schramowski and Kristian Kersting},
-      year={2023},
-      journal={NeurIPS}
+      booktitle={Advances in Neural Information Processing Systems (NeurIPS)},
+      year={2023}
 }
 ```
 
